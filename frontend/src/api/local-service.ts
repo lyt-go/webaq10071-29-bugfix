@@ -1,10 +1,28 @@
 import { MODULE_BY_KEY } from '@/data/modules'
-import { allRows, listRows, resetRows, saveRows } from '@/data/local-store'
-import type { ActionResult, EntryRow, ModuleMeta, OverviewResult, PageResult } from '@/data/types'
+import {
+  allRows,
+  listRows,
+  listReceipts,
+  mintRowUid,
+  resetRows,
+  saveReceipt,
+  saveRows,
+} from '@/data/local-store'
+import type {
+  ActionResult,
+  BatchReceipt,
+  EntryRow,
+  ModuleMeta,
+  OverviewResult,
+  PageResult,
+} from '@/data/types'
 import { domainFor } from '@/domain'
 
 // 会写进数据的「往回走」动作：命中就把这条记录标成异常态，看板上能一眼看出来。
 const NEGATIVE_ACTIONS = ['撤回', '撤销', '作废', '拒绝', '驳回', '停用', '忽略', '下线', '回滚']
+
+// 各模块用来做跨模块核对的业务编号字段。
+const REF_FIELD = '登记编号'
 
 export function moduleMeta(key: string): ModuleMeta {
   const meta = MODULE_BY_KEY.get(key)
@@ -39,6 +57,7 @@ export function createEntry(key: string, values: Record<string, string>): Action
   const id = Math.max(0, ...rows.map((row) => Number(row.id) || 0)) + 1
   const entry: EntryRow = {
     id,
+    rowUid: mintRowUid(key, id),
     ...Object.fromEntries(meta.fields.map((field) => [field, values[field]?.trim() ?? ''])),
     status: meta.statuses[0],
     pending: true,
@@ -62,7 +81,16 @@ export function runAction(key: string, id: number, action: string): ActionResult
   const hold = meta.hold
   if (hold && action === hold.action) {
     const link = rows[index][hold.match_field]
-    if (!link || listRows(hold.source).some(row => row[hold.match_field] === link && row.status === hold.source_status)) {
+    const wantedUid = hold.source_uid_field ? rows[index][hold.source_uid_field] : undefined
+    // 挂起规则：源模块里必须存在同编号且达到源状态的观测；配置了实例字段时还要身份一致。
+    // 旧提交被撤回、或重置后只剩同编号的新观测，都视为未受理，动作挂起。
+    const qualified = listRows(hold.source).some(
+      (row) =>
+        row[hold.match_field] === link &&
+        row.status === hold.source_status &&
+        (!hold.source_uid_field || !wantedUid || row.rowUid === wantedUid),
+    )
+    if (!link || !qualified) {
       return { ok: false, message: hold.message }
     }
   }
@@ -95,10 +123,15 @@ export function exportEntries(
   filters: Record<string, string> = {},
 ): { filename: string; content: string } {
   const meta = moduleMeta(key)
-  const header = ['id', ...meta.fields, 'status']
+  // rowUid 作为实例身份列写进 CSV：同编号的跨版本观测可凭它区分，回执核对的也是这一列。
+  const header = ['id', 'rowUid', ...meta.fields, 'status']
   const lines = [header.map(csvCell).join(',')]
   for (const row of filterRows(listRows(key), filters)) {
-    lines.push([row.id, ...meta.fields.map((field) => row[field] ?? ''), row.status].map(csvCell).join(','))
+    lines.push(
+      [row.id, row.rowUid, ...meta.fields.map((field) => row[field] ?? ''), row.status]
+        .map(csvCell)
+        .join(','),
+    )
   }
   return { filename: `${meta.key}.csv`, content: `\uFEFF${lines.join('\n')}` }
 }
@@ -235,13 +268,17 @@ function validateImportModule(key: string, rows: unknown[]): string[] {
   return errors
 }
 
-function sanitizeRow(row: Record<string, unknown>): EntryRow {
+function sanitizeRow(moduleKey: string, row: Record<string, unknown>): EntryRow {
+  const id = typeof row.id === 'number' ? row.id : 0
+  const rowUid =
+    typeof row.rowUid === 'string' && row.rowUid ? row.rowUid : mintRowUid(moduleKey, id)
   return {
-    id: typeof row.id === 'number' ? row.id : 0,
+    ...(row as EntryRow),
+    id,
+    rowUid,
     status: typeof row.status === 'string' ? row.status : '草稿',
     pending: typeof row.pending === 'boolean' ? row.pending : true,
     abnormal: typeof row.abnormal === 'boolean' ? row.abnormal : false,
-    ...row,
   }
 }
 
@@ -270,9 +307,10 @@ export function importFromJson(jsonStr: string): ImportResult {
         continue
       }
       const existing = existingData[key] ?? []
-      const sanitizedRows = (rows as Record<string, unknown>[]).map(sanitizeRow)
-      const existingIds = new Set(existing.map((r) => r.id))
-      const newRows = sanitizedRows.filter((r) => !existingIds.has(r.id))
+      // 以实例身份去重：同 id 但 rowUid 不同的是不同版本的观测，不能互相覆盖。
+      const existingUids = new Set(existing.map((r) => r.rowUid))
+      const sanitizedRows = (rows as Record<string, unknown>[]).map((row) => sanitizeRow(key, row))
+      const newRows = sanitizedRows.filter((r) => !existingUids.has(r.rowUid))
       saveRows(key, [...existing, ...newRows])
       result.importedModules++
       result.importedEntries += newRows.length
@@ -286,23 +324,80 @@ export function importFromJson(jsonStr: string): ImportResult {
 
 // ========== 批量操作 ==========
 
-export function batchRunAction(key: string, action: string): { success: number; failed: number; message: string } {
-  const rows = listRows(key)
-  let success = 0
-  let failed = 0
+export interface BatchActionResult {
+  success: number
+  failed: number
+  message: string
+  receipt: BatchReceipt
+}
 
-  for (const row of rows) {
+function refNoOf(row: EntryRow): string {
+  return String(row[REF_FIELD] ?? '')
+}
+
+/**
+ * 批量动作严格限定在「当前筛选范围」内执行，不再扫全模块。
+ * 回执固化当次筛选条件、范围内全部记录的实例身份，以及实际受理成功/未受理的明细：
+ * 列表只剩一条时，批量提交确认与下载都只作用于这一条，其余 59 条维持原状态。
+ */
+export function batchRunAction(
+  key: string,
+  action: string,
+  filters: Record<string, string> = {},
+): BatchActionResult {
+  const meta = moduleMeta(key)
+  // 先按筛选快照圈定范围，逐条执行时重新从存储定位，避免动作间相互影响范围本身。
+  const scopeRows = filterRows(listRows(key), filters)
+  const accepted: BatchReceipt['accepted'] = []
+  const rejected: BatchReceipt['rejected'] = []
+
+  for (const row of scopeRows) {
     const result = runAction(key, Number(row.id), action)
     if (result.ok) {
-      success++
+      const latest = listRows(key).find((candidate) => candidate.rowUid === row.rowUid)
+      accepted.push({
+        rowUid: row.rowUid,
+        id: Number(row.id),
+        refNo: refNoOf(row),
+        targetStatus: latest ? String(latest.status) : action,
+      })
     } else {
-      failed++
+      rejected.push({
+        rowUid: row.rowUid,
+        id: Number(row.id),
+        refNo: refNoOf(row),
+        reason: result.message,
+      })
     }
   }
+
+  const receipt: BatchReceipt = {
+    receiptId: `RCPT-${key}-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`,
+    moduleKey: key,
+    moduleName: meta.name,
+    action,
+    filters: Object.fromEntries(Object.entries(filters).filter(([, v]) => v.trim() !== '')),
+    scope: scopeRows.map((row) => ({
+      rowUid: row.rowUid,
+      id: Number(row.id),
+      refNo: refNoOf(row),
+    })),
+    accepted,
+    rejected,
+    success: accepted.length,
+    failed: rejected.length,
+    createdAt: new Date().toISOString(),
+  }
+  saveReceipt(receipt)
+
   return {
-    success,
-    failed,
-    message: `批量${action}: 成功${success}条, 失败${failed}条`,
+    success: accepted.length,
+    failed: rejected.length,
+    message:
+      rejected.length > 0
+        ? `批量${action}: 受理${accepted.length}条, 挂起/失败${rejected.length}条（详见回执）`
+        : `批量${action}: 成功${accepted.length}条, 失败0条`,
+    receipt,
   }
 }
 
@@ -326,11 +421,138 @@ export function batchResetAll(): void {
   }
 }
 
+// ========== 回执查询与核对 ==========
+
+/** 取本模块（或全部）历史批量动作回执，按时间倒序。切到别的筛选后仍可回看。 */
+export function listBatchReceipts(moduleKey?: string): BatchReceipt[] {
+  return listReceipts(moduleKey)
+}
+
+export type ReceiptReconcile = {
+  receiptId: string
+  /** 回执登记的受理身份，在当前存储里仍能按 rowUid 找到且状态对得上的记录。 */
+  matched: { rowUid: string; id: number; refNo: string; status: string; inCurrentFilter: boolean }[]
+  /** 回执里有、当前存储已找不到的身份（典型：模块被重置，旧观测消失）。 */
+  missing: { rowUid: string; id: number; refNo: string }[]
+  /** 同编号但 rowUid 已变的新观测：不能承接旧次提交，单独标出。 */
+  replaced: { receiptRowUid: string; id: number; refNo: string; currentRowUid: string; status: string }[]
+  consistent: boolean
+}
+
+/**
+ * 回执范围与当前实际 CSV/存储对不上时的核对：
+ * 以 rowUid 为实际身份比对，区分「仍存在」「已缺失（旧观测被重置覆盖）」「同编号换了新实例」。
+ */
+export function reconcileReceipt(
+  receiptId: string,
+  filters: Record<string, string> = {},
+): ReceiptReconcile {
+  const receipt = listReceipts().find((item) => item.receiptId === receiptId)
+  if (!receipt) {
+    throw new Error(`没有找到回执 ${receiptId}`)
+  }
+  const currentRows = listRows(receipt.moduleKey)
+  const byUid = new Map(currentRows.map((row) => [row.rowUid, row]))
+  const currentFilterUids = new Set(filterRows(currentRows, filters).map((row) => row.rowUid))
+
+  const matched: ReceiptReconcile['matched'] = []
+  const missing: ReceiptReconcile['missing'] = []
+  const replaced: ReceiptReconcile['replaced'] = []
+
+  for (const item of receipt.accepted) {
+    const live = byUid.get(item.rowUid)
+    if (live) {
+      matched.push({
+        rowUid: item.rowUid,
+        id: item.id,
+        refNo: item.refNo,
+        status: String(live.status),
+        inCurrentFilter: currentFilterUids.has(item.rowUid),
+      })
+      continue
+    }
+    // 身份没了：看看是不是同编号被新版本观测顶替。
+    const successor = currentRows.find((row) => refNoOf(row) === item.refNo && row.rowUid !== item.rowUid)
+    if (successor) {
+      replaced.push({
+        receiptRowUid: item.rowUid,
+        id: item.id,
+        refNo: item.refNo,
+        currentRowUid: successor.rowUid,
+        status: String(successor.status),
+      })
+    } else {
+      missing.push({ rowUid: item.rowUid, id: item.id, refNo: item.refNo })
+    }
+  }
+
+  return {
+    receiptId,
+    matched,
+    missing,
+    replaced,
+    consistent: missing.length === 0 && replaced.length === 0,
+  }
+}
+
+/** 回执 CSV：只导出当次范围内「实际受理」的记录身份，与列表可见范围保持一致。 */
+export function exportReceiptCsv(receiptId: string): { filename: string; content: string } {
+  const receipt = listReceipts().find((item) => item.receiptId === receiptId)
+  if (!receipt) {
+    throw new Error(`没有找到回执 ${receiptId}`)
+  }
+  const header = ['receiptId', 'rowUid', 'id', '登记编号', '动作', '受理后状态', '受理时刻']
+  const lines = [header.map(csvCell).join(',')]
+  for (const item of receipt.accepted) {
+    lines.push(
+      [receipt.receiptId, item.rowUid, item.id, item.refNo, receipt.action, item.targetStatus, receipt.createdAt]
+        .map(csvCell)
+        .join(','),
+    )
+  }
+  return {
+    filename: `${receipt.moduleKey}-receipt-${receipt.receiptId}.csv`,
+    content: `\uFEFF${lines.join('\n')}`,
+  }
+}
+
+export function downloadReceiptCsv(receiptId: string): void {
+  const { filename, content } = exportReceiptCsv(receiptId)
+  const blob = new Blob([content], { type: 'text/csv;charset=utf-8' })
+  const url = URL.createObjectURL(blob)
+  const anchor = document.createElement('a')
+  anchor.href = url
+  anchor.download = filename
+  document.body.appendChild(anchor)
+  anchor.click()
+  document.body.removeChild(anchor)
+  URL.revokeObjectURL(url)
+}
+
+/** 供试跑/发布前查询：原选择（按业务编号，必要时按实例身份）当前是否已实际受理。 */
+export function checkAcceptance(
+  key: string,
+  refNo: string,
+  rowUid?: string,
+): { accepted: boolean; current: EntryRow | undefined; sameRefOthers: EntryRow[]; message: string } {
+  const rows = listRows(key)
+  const sameRef = rows.filter((row) => refNoOf(row) === refNo)
+  const current = rowUid ? rows.find((row) => row.rowUid === rowUid) : sameRef[0]
+  const accepted = Boolean(current && current.status === '已确认')
+  const sameRefOthers = sameRef.filter((row) => row.rowUid !== (rowUid ?? current?.rowUid))
+  const message = accepted
+    ? `原选择「${refNo}」已实际受理（已确认），可凭回执供试跑核查`
+    : current
+      ? `原选择「${refNo}」当前状态为「${current.status}」，尚未受理，试跑保持未获样本`
+      : `原选择「${refNo}」的实例已不存在（可能已重置），同编号的新观测不能承接旧次提交`
+  return { accepted, current, sameRefOthers, message }
+}
+
 // ========== 增强导出 ==========
 
 export function downloadCrossModuleCsv(): void {
   const data = allRows()
-  const header = ['模块', 'ID', '状态', '待处理', '异常']
+  const header = ['模块', 'ID', '实例身份', '状态', '待处理', '异常']
   const lines = [header.map(csvCell).join(',')]
   for (const [key, rows] of Object.entries(data)) {
     const meta = MODULE_BY_KEY.get(key)
@@ -339,6 +561,7 @@ export function downloadCrossModuleCsv(): void {
       lines.push([
         name,
         row.id,
+        row.rowUid,
         String(row.status),
         row.pending ? '是' : '否',
         row.abnormal ? '是' : '否',
@@ -389,29 +612,30 @@ export function aggregateByPagePath(): PageLoadAggregation[] {
     return map.get(key)!
   }
 
-  for (const row of data.timeline ?? []) {
+  // 聚合只统计实际受理（已确认）的观测：遗漏/未受理的草稿不能让发布结果错位后再次放行。
+  for (const row of (data.timeline ?? []).filter((r) => r.status === '已确认')) {
     const path = String(row['页面路径'] ?? '未知')
     getOrCreate(path).timelineCount++
   }
-  for (const row of data.ttfb ?? []) {
+  for (const row of (data.ttfb ?? []).filter((r) => r.status === '已确认')) {
     const path = String(row['请求URL'] ?? '').split('/').slice(0, 3).join('/') || '未知'
     const bucket = getOrCreate(path)
     bucket.ttfbSum += Number(row['TTFB毫秒']) || 0
     bucket.ttfbCount++
   }
-  for (const row of data.fcp ?? []) {
+  for (const row of (data.fcp ?? []).filter((r) => r.status === '已确认')) {
     const path = String(row['绘制元素'] ?? '').split('/').slice(0, 3).join('/') || '未知'
     const bucket = getOrCreate(path)
     bucket.fcpSum += Number(row['绘制时刻']) || 0
     bucket.fcpCount++
   }
-  for (const row of data.lcp ?? []) {
+  for (const row of (data.lcp ?? []).filter((r) => r.status === '已确认')) {
     const path = String(row['元素标签'] ?? '').split('/').slice(0, 3).join('/') || '未知'
     const bucket = getOrCreate(path)
     bucket.lcpSum += Number(row['呈现时刻']) || 0
     bucket.lcpCount++
   }
-  for (const row of data.tti ?? []) {
+  for (const row of (data.tti ?? []).filter((r) => r.status === '已确认')) {
     const path = String(row['就绪时刻'] ?? '').split('/').slice(0, 3).join('/') || '未知'
     const bucket = getOrCreate(path)
     bucket.ttiSum += Number(row['就绪时刻']) || 0

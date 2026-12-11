@@ -1,8 +1,11 @@
 import type { EntryRow } from './types'
 
+// 示例数据在播种时还没有实例身份，rowUid 由 local-store 首次读取/重置时统一补换发。
+type SeedRow = Omit<EntryRow, 'rowUid'>
+
 // 示例数据：首次打开时播种，之后浏览器里的改动优先，重置才会回到这份。
 // 每个模块3-5条有意义的示例数据，数据之间有关联关系
-export const SEED_ROWS: Record<string, EntryRow[]> = {
+export const SEED_ROWS: Record<string, SeedRow[]> = {
   "timeline": [
     {
       "id": 1, "status": "已确认", "pending": false, "abnormal": false,
